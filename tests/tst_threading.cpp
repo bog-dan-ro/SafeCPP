@@ -656,6 +656,62 @@ TEST(Threading, sharedCopyOnWriteCastsAndObserversRaceWithTheSlotMovingOn)
     CHECK_EQ(slot.weakCount(), size_t(1));
 }
 
+TEST(Threading, sharedCopyOnWriteReplaceRacesWithWritersReadersAndSnapshots)
+{
+    // The replacing thread hands the slot the same two objects over and over, so
+    // it keeps coming back to blocks it had while guards from back then are still
+    // out. Neither object may ever see a write made through the slot.
+    Tracked::resetCounters();
+    {
+        const auto first = safe::makeCopyOnWrite<Tracked>(1000, "1000");
+        const auto second = safe::makeCopyOnWrite<Tracked>(2000, "2000");
+        auto slot = safe::makeSharedCopyOnWrite<Tracked>(0, "0");
+        {
+            std::vector<std::jthread> threads;
+            for (int i = 0; i < std::max(threadCount, 4); ++i) {
+                threads.emplace_back([pointer = slot, &first, &second, i] {
+                    for (int n = 0; n < iterations; ++n) {
+                        switch (i % 4) {
+                        case 0:
+                            pointer.replace(n % 2 == 0 ? first : second);
+                            break;
+                        case 1: {
+                            auto guard = pointer.writeLock();
+                            ++guard->value;
+                            guard->tag = std::to_string(guard->value);
+                            break;
+                        }
+                        case 2: {
+                            auto guard = pointer.readLock();
+                            CHECK_EQ(guard->tag, std::to_string(guard->value));
+                            break;
+                        }
+                        default: {
+                            auto snapshot = pointer.snapshot();
+                            const int value = snapshot.readLock()->value;
+                            CHECK(bool(safe::staticCast<const Tracked>(pointer)));
+                            std::this_thread::yield();
+                            CHECK_EQ(snapshot.readLock()->value, value);
+                            break;
+                        }
+                        }
+                    }
+                });
+            }
+        }
+        CHECK_EQ(first.readLock()->value, 1000);
+        CHECK_EQ(first.readLock()->tag, "1000");
+        CHECK_EQ(second.readLock()->value, 2000);
+        CHECK_EQ(second.readLock()->tag, "2000");
+        CHECK_EQ(slot.useCount(), size_t(1));
+
+        const int value = slot.readLock()->value;
+        CHECK(value >= 1000);
+        CHECK_EQ(slot.readLock()->tag, std::to_string(value));
+    }
+    CHECK_EQ(Tracked::alive.load(), 0);
+}
+
 TEST(Threading, everyThreadGetsTheSameSlotOfOneCopyOnWritePointer)
 {
     Tracked::resetCounters();

@@ -92,6 +92,11 @@ concept CanAllocateSharedCopyOnWrite =
 template<typename P>
 concept CanWriteLock = requires(P pointer) { pointer.writeLock(); };
 
+template<typename P, typename Value>
+concept CanReplace = requires(P pointer, Value &&value) {
+    pointer.replace(std::forward<Value>(value));
+};
+
 template<typename P>
 concept CanLockAll = requires(P pointer) { safe::lockAll(pointer); };
 
@@ -236,6 +241,17 @@ static_assert(CanWriteLock<safe::SharedCopyOnWritePtr<Tracked>>);
 // A CopyOnWritePtr still has no write lock when it is const
 static_assert(CanWriteLock<safe::CopyOnWritePtr<Tracked> &>);
 static_assert(!CanWriteLock<const safe::CopyOnWritePtr<Tracked> &>);
+
+// Replacing the object changes the slot, like a write. It takes what converts to
+// a CopyOnWritePtr: the value of a SharedCopyOnWritePtr is spelled snapshot(),
+// and a slot always has an object.
+static_assert(CanReplace<const safe::SharedCopyOnWritePtr<Tracked> &, safe::CopyOnWritePtr<Tracked>>);
+static_assert(CanReplace<safe::SharedCopyOnWritePtr<Tracked>, const safe::CopyOnWritePtr<Tracked> &>);
+static_assert(CanReplace<safe::SharedCopyOnWritePtr<Base>, safe::CopyOnWritePtr<Derived>>);
+static_assert(!CanReplace<safe::SharedCopyOnWritePtr<Derived>, safe::CopyOnWritePtr<Base>>);
+static_assert(
+    !CanReplace<safe::SharedCopyOnWritePtr<Tracked>, const safe::SharedCopyOnWritePtr<Tracked> &>);
+static_assert(!CanReplace<safe::SharedCopyOnWritePtr<Tracked>, std::nullptr_t>);
 
 // The guards are the ones every other pointer hands out
 static_assert(
@@ -1749,6 +1765,194 @@ TEST(SharedCopyOnWrite, sharedFromThisFollowsTheObjectNotTheSlot)
     auto cloneSelf = pointer.readLock()->sharedFromThis();
     REQUIRE(bool(cloneSelf));
     CHECK(pointer == cloneSelf);
+}
+
+// ---------------------------------------------------------------------------
+// Replacing the object of a slot
+
+TEST(SharedCopyOnWrite, replaceGivesEveryPointerOfTheSlotTheObjectOfAnother)
+{
+    Tracked::resetCounters();
+    {
+        auto first = safe::makeCopyOnWrite<Tracked>(1);
+        safe::SharedCopyOnWritePtr<Tracked> forFirst = first;
+        auto second = first;
+        safe::SharedCopyOnWritePtr<Tracked> forSecond = second;
+        auto alsoForSecond = forSecond;
+
+        forFirst.writeLock()->value = 11; // first goes its own way
+        CHECK_EQ(second.readLock()->value, 1);
+        CHECK_EQ(Tracked::copied.load(), 1);
+
+        const void *slot = forSecond.owner();
+        alsoForSecond.replace(forFirst.snapshot());
+        CHECK_EQ(Tracked::copied.load(), 1); // nothing is cloned
+        CHECK_EQ(forSecond.readLock()->value, 11);
+        CHECK_EQ(alsoForSecond.readLock()->value, 11);
+        CHECK_EQ(second.readLock()->value, 11); // the CopyOnWritePtr of the slot too
+        CHECK(forSecond.owner() == slot);
+        CHECK(forSecond != forFirst); // two slots...
+        CHECK(forSecond == first);    // ... holding one object
+
+        // Until one of them writes
+        forSecond.writeLock()->value = 2;
+        CHECK_EQ(Tracked::copied.load(), 2);
+        CHECK_EQ(alsoForSecond.readLock()->value, 2);
+        CHECK_EQ(second.readLock()->value, 2);
+        CHECK_EQ(forFirst.readLock()->value, 11);
+        CHECK_EQ(first.readLock()->value, 11);
+
+        forFirst.writeLock()->value = 12; // which leaves the other one alone again
+        CHECK_EQ(Tracked::copied.load(), 2);
+        CHECK_EQ(forSecond.readLock()->value, 2);
+    }
+    CHECK_EQ(Tracked::alive.load(), 0);
+}
+
+TEST(SharedCopyOnWrite, replaceTakesOverAnObjectNobodyElseHas)
+{
+    Tracked::resetCounters();
+    auto element = safe::makeCopyOnWrite<Tracked>(1);
+    safe::SharedCopyOnWritePtr<Tracked> handle = element;
+    auto copy = handle;
+
+    handle.replace(safe::makeCopyOnWrite<Tracked>(2));
+    CHECK_EQ(copy.readLock()->value, 2);
+    CHECK_EQ(element.readLock()->value, 2);
+    // element still holds the reference it had, see
+    // theFirstWriteClonesWhileThePointerStillHoldsItsOwnReference
+    CHECK_EQ(Tracked::alive.load(), 2);
+
+    element.writeLock()->value = 3; // the slot is the only owner, in place
+    CHECK_EQ(Tracked::copied.load(), 0);
+    CHECK_EQ(Tracked::alive.load(), 1);
+    CHECK_EQ(copy.readLock()->value, 3);
+
+    // The object the slot has already: nothing changes, nothing is left shared
+    handle.replace(copy.snapshot());
+    handle.replace(element);
+    copy.writeLock()->value = 4;
+    CHECK_EQ(Tracked::copied.load(), 0);
+    CHECK_EQ(element.readLock()->value, 4);
+    CHECK_EQ(handle.useCount(), std::size_t(3));
+}
+
+TEST(SharedCopyOnWrite, replaceKeepsEveryPointerOfTheSlotOnItsPartOfTheObject)
+{
+    auto element = safe::makeCopyOnWrite<Both>();
+    safe::SharedCopyOnWritePtr<Right> right = element;
+    safe::SharedCopyOnWritePtr<Left> left = element;
+    auto both = safe::dynamicCast<Both>(right);
+    REQUIRE(bool(both));
+
+    auto other = safe::makeCopyOnWrite<Both>();
+    {
+        auto guard = other.writeLock();
+        guard->left = 11;
+        guard->right = 21;
+        guard->both = 31;
+    }
+
+    // Through the base class that does not start where the object starts
+    right.replace(other);
+    CHECK(right == other);
+    CHECK_EQ(right.readLock()->right, 21);
+    CHECK_EQ(left.readLock()->left, 11);
+    CHECK_EQ(both.readLock()->both, 31);
+    CHECK_EQ(element.readLock()->right, 21);
+
+    // And with the CopyOnWritePtr of the slot looking at a base class as well
+    safe::CopyOnWritePtr<Right> asRight = std::move(element);
+    left.replace(safe::makeCopyOnWrite<Both>());
+    CHECK_EQ(asRight.readLock()->right, 20);
+    CHECK_EQ(both.readLock()->left, 10);
+
+    // A clone made afterwards is still the whole object
+    auto before = right.snapshot();
+    right.writeLock()->right = 22;
+    CHECK(left != before);
+    CHECK_EQ(both.readLock()->both, 30);
+    CHECK_EQ(asRight.readLock()->right, 22);
+    CHECK_EQ(before.readLock()->right, 20);
+    CHECK_EQ(other.readLock()->right, 21); // never written through the slot
+}
+
+TEST(SharedCopyOnWrite, replaceRefusesAnObjectClonedAsAnotherType)
+{
+    // A pointer of the slot may look at the Derived a Base view hides, so a plain
+    // Base has nothing where that pointer looks
+    safe::SharedCopyOnWritePtr<Base> base = safe::makeSharedCopyOnWrite<Derived>();
+    auto derived = safe::dynamicCast<Derived>(base);
+    REQUIRE(bool(derived));
+    const auto refuses = [&base](safe::CopyOnWritePtr<Base> value) {
+        try {
+            base.replace(std::move(value));
+        } catch (const std::invalid_argument &) {
+            return true;
+        }
+        return false;
+    };
+
+    const void *object = base.snapshot().owner();
+    auto plainBase = safe::makeCopyOnWrite<Base>();
+    CHECK(refuses(plainBase));
+    CHECK(base.snapshot().owner() == object); // the slot keeps its object
+    CHECK_EQ(derived.readLock()->derived, 2);
+    CHECK_EQ(plainBase.useCount(), std::size_t(1)); // and the other one is let go
+
+    // Another Derived is fine, as whatever type it comes
+    safe::CopyOnWritePtr<Base> anotherDerived = safe::makeCopyOnWrite<Derived>();
+    base.replace(anotherDerived);
+    CHECK(base == anotherDerived);
+    CHECK_EQ(derived.readLock()->derived, 2);
+
+    // An adopted object is cloned as the type it was adopted as
+    safe::SharedPtr<Base> shared = safe::makeShared<Derived>();
+    CHECK(refuses(safe::CopyOnWritePtr<Base>(shared)));
+    CHECK(base == anotherDerived);
+    base.replace(safe::CopyOnWritePtr<Base>(safe::staticCast<Derived>(shared)));
+    CHECK(base == shared);
+
+    derived.writeLock()->derived = 3; // clones a Derived, shared keeps its object
+    CHECK_EQ(base.readLock()->base, 1);
+    CHECK_EQ(derived.readLock()->derived, 3);
+    CHECK_EQ(safe::staticCast<Derived>(shared).readLock()->derived, 2);
+}
+
+TEST(SharedCopyOnWrite, replaceLeavesTheGuardsOfThePreviousObjectOnIt)
+{
+    Tracked::resetCounters();
+    {
+        auto pointer = safe::makeSharedCopyOnWrite<Tracked>(1);
+
+        // A write under way came first. It ends on the object the slot leaves,
+        // replacing does not wait for it.
+        {
+            auto guard = pointer.writeLock();
+            pointer.replace(safe::makeCopyOnWrite<Tracked>(2));
+            guard->value = 3;
+            CHECK_EQ(pointer.readLock()->value, 2);
+        }
+        CHECK_EQ(pointer.readLock()->value, 2);
+        CHECK_EQ(Tracked::alive.load(), 1);
+
+        // The slot can come back to an object it had while a guard from back then
+        // is still out. That guard is not one of the slot's own any more.
+        {
+            auto previous = pointer.snapshot();
+            auto guard = pointer.readLock();
+            pointer.replace(safe::makeCopyOnWrite<Tracked>(4));
+            pointer.replace(std::move(previous));
+            CHECK_EQ(guard->value, 2);
+        }
+        CHECK_EQ(pointer.readLock()->value, 2);
+
+        pointer.writeLock()->value = 5; // nobody else has the object, in place
+        CHECK_EQ(Tracked::copied.load(), 0);
+        CHECK_EQ(Tracked::alive.load(), 1);
+        CHECK_EQ(pointer.readLock()->value, 5);
+    }
+    CHECK_EQ(Tracked::alive.load(), 0);
 }
 
 // ---------------------------------------------------------------------------

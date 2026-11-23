@@ -151,6 +151,12 @@ void sharedCopyOnWrite()
     auto snapshot = item(0).snapshot();
     item(0).writeLock()->b = 1;
     println("  snapshot = {}, working = {}", snapshot.readLock()->b, working[0].readLock()->b);
+
+    // The way back in: every pointer of the slot gets the snapshot's object
+    item(0).replace(snapshot);
+    println("  replaced: working = {}, early copy = {}",
+            working[0].readLock()->b,
+            early.readLock()->b);
 }
 
 void conversionsAndCasts()

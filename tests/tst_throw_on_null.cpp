@@ -84,6 +84,22 @@ TEST(ThrowOnNull, lockingANullPointerThrows)
     CHECK_EQ(target.readLock()->value, 1);
 }
 
+TEST(ThrowOnNull, replacingWithOrThroughANullPointerThrowsAndChangesNothing)
+{
+    Tracked::resetCounters();
+    {
+        auto pointer = safe::makeSharedCopyOnWrite<Tracked>(1);
+        CHECK(throwsBadPointerAccess([&] { pointer.replace(safe::CopyOnWritePtr<Tracked>{}); }));
+        CHECK_EQ(pointer.readLock()->value, 1);
+
+        safe::SharedCopyOnWritePtr<Tracked> empty;
+        CHECK(throwsBadPointerAccess([&] { empty.replace(safe::makeCopyOnWrite<Tracked>(2)); }));
+        CHECK(!empty);
+        CHECK_EQ(Tracked::alive.load(), 1);
+    }
+    CHECK_EQ(Tracked::alive.load(), 0);
+}
+
 TEST(ThrowOnNull, isALogicError)
 {
     safe::SharedPtr<Tracked> empty;

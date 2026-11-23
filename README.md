@@ -216,13 +216,31 @@ knows the object they currently have. A copy of `working[3]` is still an indepen
   `writeLock()`, or a move (a growing `std::vector` moves its elements).
 - **Assigning to the `CopyOnWritePtr` makes it a different pointer.** The
   `SharedCopyOnWritePtr`s made before keep their slot and its value; moving the
-  pointer takes them along.
+  pointer takes them along. To hand all of them another value, call `replace()` on
+  one of them.
 - **`snapshot()` is the way out.** It returns an independent `CopyOnWritePtr` to the
   current value without cloning anything; the slot clones on its next write. It never
   waits: taken while another thread holds a write lock, it shows what that write
   leaves behind. `CopyOnWritePtr<Item> branch(p)` does the same; it is explicit, so a
   function still declared to return a `CopyOnWritePtr` does not compile instead of
   handing out detached copies again.
+- **`replace()` is the way back in.** It hands every pointer of the slot, the
+  `CopyOnWritePtr` included, the object of another `CopyOnWritePtr`, a snapshot for
+  instance. Nothing is cloned: the slot shares that object until either side writes,
+  then the writer clones as usual. Assigning a `SharedCopyOnWritePtr` re-seats that
+  one pointer; `replace()` changes the slot, so like `writeLock()` it is const.
+
+  ```cpp
+  auto before = item(3).snapshot();
+  item(3).writeLock()->name = "z";
+  item(3).replace(before);                     // working[3] and early: the old name
+  ```
+
+  It never waits: a guard of the object the slot leaves ends on that object, a write
+  under way included. Every pointer of the slot finds its `T` at the same place in
+  the new object, so both objects must be cloned as the same type (the complete one,
+  or the one it was adopted as). Otherwise `std::invalid_argument` is thrown and the
+  slot keeps what it had.
 - **`writeLock()` is const**, so it works on a temporary and on a const pointer. A
   write changes the object and the slot, never the pointer.
 - **Two kinds of equality.** Two `SharedCopyOnWritePtr` are equal if they share a
@@ -425,6 +443,7 @@ that cannot be constant-evaluated by this implementation.
 | `makeCopyOnWrite<T>(args…)` / `allocateCopyOnWrite<T>(allocator, args…)` | constructs a copy-on-write pointer |
 | `makeSharedCopyOnWrite<T>(args…)` / `allocateSharedCopyOnWrite<T>(allocator, args…)` | a copy-on-write pointer whose copies share one slot |
 | `SharedCopyOnWritePtr = copyOnWritePtr` / `snapshot()` | shares the slot of that pointer / an independent `CopyOnWritePtr` again |
+| `SharedCopyOnWritePtr::replace(copyOnWritePtr)` | every pointer of the slot gets that object, nothing is cloned |
 | `SharedPtr = copyOnWritePtr` | a plain shared view of its object: writes in place, never clones |
 | `SharedPtr(pointer[, deleter[, allocator]])` | adopts a non-null external object |
 | `SharedPtr(owner, alias)` | shares an owner while exposing a protected subobject |

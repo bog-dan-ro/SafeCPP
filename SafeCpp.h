@@ -357,6 +357,16 @@ struct CloneResult
     void *data{nullptr};
 };
 
+// An object the way a cloneStatic() function sees it: the function clones the
+// object at root as the type it was made for. So the function also names the
+// type: two objects are cloned as the same type exactly when theirs are equal.
+template<SharedMutex M>
+struct CloneSource
+{
+    CloneResult<M> (*function)(const void *, const void *){nullptr};
+    const void *root{nullptr};
+};
+
 template<SharedMutex M>
 struct ControlBlockBase
 {
@@ -375,6 +385,12 @@ struct ControlBlockBase
     // implement it: an empty result means "this block cannot clone", which keeps
     // plain SharedPtr users from having to provide (or pay for) a copy constructor.
     virtual CloneResult<M> clone([[maybe_unused]] const void *oldData) const { return {}; }
+    // The object clone(address) would copy, as a CloneSource. Empty exactly when
+    // clone(address) is.
+    virtual CloneSource<M> cloneSource([[maybe_unused]] const void *address) const noexcept
+    {
+        return {};
+    }
     virtual void *getDeleter(const std::type_info &) noexcept { return nullptr; }
 
     void addShared() noexcept { sharedRefs.fetch_add(1, std::memory_order_relaxed); }
@@ -546,6 +562,15 @@ struct InplaceControlBlock final
         else
             return {};
     }
+
+    CloneSource<M> cloneSource([[maybe_unused]] const void *address) const noexcept override
+    {
+        if constexpr (Cloneable) {
+            if (pointsInto(data.get(), address))
+                return {&cloneStatic<std::remove_cv_t<T>, M>, data.get()};
+        }
+        return {};
+    }
 };
 
 template<typename Block, typename Allocator, typename... Args>
@@ -658,6 +683,12 @@ allocateExternalControlBlock(const Allocator &allocator, Y *pointer, const Delet
 // slot's own, and the pins are the references the slot handed to its own lock
 // guards and to the threads still waiting for the lock. Those are not other
 // owners. Counting them as such would clone the object on every contended write.
+//
+// The slot moves on when a write clones the object, and when replace() hands it
+// the object of another pointer. The latter can take it back to a block it had
+// before, while a pin from back then is still out. So a pin remembers the
+// generation of the slot it was taken in, not the block: only that tells whether
+// the slot is still where the pin was taken.
 template<SharedMutex M>
 struct CopyOnWriteSlot
 {
@@ -671,6 +702,7 @@ struct CopyOnWriteSlot
         CloneFunction clone;
         const void *cloneRoot;
         bool shared; // owned outside of the slot too, as far as it was known then
+        std::size_t generation;
     };
 
     // The pointers sharing the slot, the CopyOnWritePtr it belongs to included
@@ -681,7 +713,9 @@ struct CopyOnWriteSlot
     std::atomic<std::size_t> weakRefs{1};
 
     // Held by the one writer that clones the object, so writers racing for the
-    // first write do not each make a clone. Never taken on any other path.
+    // first write do not each make a clone. Never taken on any other path:
+    // replace() does not queue up here, so a clone may turn out to be of an
+    // object the slot has left meanwhile.
     M detachMutex;
 
     // Guards everything below
@@ -693,8 +727,10 @@ struct CopyOnWriteSlot
     // All pins that are still out, those to earlier blocks included. A lock guard
     // can outlive every pointer, and it needs the slot to return its pin to.
     std::size_t livePins{0};
+    // How often the slot has moved on, see above
+    std::size_t generation{0};
     // How to clone an object adopted from a plain SharedPtr, see CopyOnWritePtr.
-    // Only ever describes the block the slot was created with.
+    // Only ever describes the block the slot has, and only until it is cloned.
     CloneFunction clone;
     const void *cloneRoot;
 
@@ -775,16 +811,17 @@ struct CopyOnWriteSlot
         cb->addShared();
         ++pins;
         ++livePins;
-        return {cb, data, clone, cloneRoot, shared};
+        return {cb, data, clone, cloneRoot, shared, generation};
     }
 
-    void unpin(ControlBlockBase<M> *block) noexcept
+    // Returns the pin of block taken in the generation pinnedGeneration
+    void unpin(ControlBlockBase<M> *block, std::size_t pinnedGeneration) noexcept
     {
         bool current = false;
         bool last = false;
         {
             const std::lock_guard guard(spin);
-            current = block == cb;
+            current = pinnedGeneration == generation;
             if (current) {
                 // Both counts drop in one step, or a writer looking in between
                 // would take this reference for an outside owner. The slot's own
@@ -810,7 +847,7 @@ struct CopyOnWriteSlot
     {
         const std::lock_guard guard(spin);
         cb->addShared();
-        return {cb, data, clone, cloneRoot, true};
+        return {cb, data, clone, cloneRoot, true, generation};
     }
 
     const void *currentOwner() noexcept
@@ -825,16 +862,10 @@ struct CopyOnWriteSlot
         return cb->sharedRefs.load(std::memory_order_relaxed);
     }
 
-    bool isCurrent(const ControlBlockBase<M> *block) noexcept
-    {
-        const std::lock_guard guard(spin);
-        return block == cb;
-    }
-
     enum class CastCheck { Allowed, Refused, Moved };
 
     // Whether a pointer of the slot that looks at a From may get a sibling
-    // looking at a To, given that the cast worked on the object in block.
+    // looking at a To, given that the cast worked on the object pinned.
     //
     // A block that clones itself copies its complete type, so whatever a cast
     // finds in the object is in every clone too. An object adopted from a plain
@@ -843,10 +874,10 @@ struct CopyOnWriteSlot
     // be left pointing past its object. Only what is known to be inside is let
     // through: a base of From, or the adopted type itself.
     template<typename From, typename To>
-    CastCheck admitCast(const ControlBlockBase<M> *block) noexcept
+    CastCheck admitCast(const Pinned &pinned) noexcept
     {
         const std::lock_guard guard(spin);
-        if (block != cb)
+        if (pinned.generation != generation)
             return CastCheck::Moved;
         if (!clone)
             return CastCheck::Allowed;
@@ -867,29 +898,31 @@ struct CopyOnWriteSlot
         return cb->weakRefs.load(std::memory_order_relaxed);
     }
 
-    bool sharesWithOthers(const ControlBlockBase<M> *block) noexcept
+    bool sharesWithOthers(const Pinned &pinned) noexcept
     {
         const std::lock_guard guard(spin);
-        return block == cb && cb->sharedRefs.load(std::memory_order_acquire) > pins + 1;
+        return pinned.generation == generation
+               && cb->sharedRefs.load(std::memory_order_acquire) > pins + 1;
     }
 
-    bool ownsExclusively(const ControlBlockBase<M> *block) noexcept
+    bool ownsExclusively(const Pinned &pinned) noexcept
     {
         const std::lock_guard guard(spin);
-        return block == cb && cb->sharedRefs.load(std::memory_order_acquire) <= pins + 1;
+        return pinned.generation == generation
+               && cb->sharedRefs.load(std::memory_order_acquire) <= pins + 1;
     }
 
     // Unpins when a lock or a clone throws
     struct PinGuard
     {
         CopyOnWriteSlot *slot;
-        ControlBlockBase<M> *cb;
+        const Pinned &pinned;
         bool active{true};
 
         ~PinGuard()
         {
             if (active)
-                slot->unpin(cb);
+                slot->unpin(pinned.cb, pinned.generation);
         }
     };
 
@@ -898,7 +931,7 @@ struct CopyOnWriteSlot
     Pinned lockShared()
     {
         const Pinned pinned = pin();
-        PinGuard guard{this, pinned.cb};
+        PinGuard guard{this, pinned};
         // A writer may move the slot on while we wait. Reading the block that was
         // current when the read began is still a correct read, it only came first.
         pinned.cb->mutex.lock_shared();
@@ -910,7 +943,7 @@ struct CopyOnWriteSlot
     {
         for (;;) {
             const Pinned pinned = pin();
-            PinGuard guard{this, pinned.cb};
+            PinGuard guard{this, pinned};
 
             if (pinned.shared) {
                 detach(pinned);
@@ -921,7 +954,7 @@ struct CopyOnWriteSlot
             // Waiting for the lock can take a while, so look again now that
             // nobody can get in: a snapshot taken in the meantime must not see
             // this write, and another writer may have moved the slot on.
-            if (ownsExclusively(pinned.cb)) {
+            if (ownsExclusively(pinned)) {
                 guard.active = false;
                 return pinned;
             }
@@ -934,7 +967,7 @@ struct CopyOnWriteSlot
     {
         const std::lock_guard serialize(detachMutex);
 
-        ControlBlockBase<M> *previous = nullptr;
+        ControlBlockBase<M> *dropped = nullptr;
         {
             // Protects the copy constructor. Shared, the block is not ours alone.
             // Kept until the slot has moved: the other owner may be gone by then,
@@ -944,7 +977,7 @@ struct CopyOnWriteSlot
 
             // Another writer has moved the slot already, or the other owners are
             // gone: nothing to clone, lock whatever the slot points to now
-            if (!sharesWithOthers(pinned.cb))
+            if (!sharesWithOthers(pinned))
                 return;
 
             CloneResult<M> cloned = pinned.cb->clone(pinned.data);
@@ -957,20 +990,81 @@ struct CopyOnWriteSlot
                     "safe::SharedCopyOnWritePtr cannot clone the object it shares");
             }
 
-            // Only the holder of detachMutex moves the slot, it is still where
-            // sharesWithOthers() saw it
             const std::lock_guard guard(spin);
-            previous = cb;
-            cb = cloned.cb;
-            data = cloned.data;
-            // The pins belong to the previous block, where they are ordinary
-            // references now
-            pins = 0;
-            // The new block clones itself
-            clone = nullptr;
-            cloneRoot = nullptr;
+            if (pinned.generation != generation) {
+                // replace() moved the slot on while the copy was made, the copy
+                // is of an object the slot does not have any more
+                dropped = cloned.cb;
+            } else {
+                dropped = cb;
+                cb = cloned.cb;
+                data = cloned.data;
+                // The pins belong to the previous block, where they are ordinary
+                // references now
+                pins = 0;
+                ++generation;
+                // The new block clones itself
+                clone = nullptr;
+                cloneRoot = nullptr;
+            }
         }
-        previous->releaseShared();
+        dropped->releaseShared();
+    }
+
+    // How the object of block, at blockData, is cloned. The block's own clone
+    // comes first, like in detach().
+    static CloneSource<M> sourceOf(const ControlBlockBase<M> *block,
+                                   const void *blockData,
+                                   CloneFunction blockClone,
+                                   const void *blockCloneRoot) noexcept
+    {
+        const CloneSource<M> own = block->cloneSource(blockData);
+        return own.function ? own : CloneSource<M>{blockClone, blockCloneRoot};
+    }
+
+    // Moves the slot to block without cloning anything: from here on every
+    // pointer of the slot has the object of block, which stays shared with
+    // whoever else owns it until a write clones it. Takes over the reference the
+    // caller holds to block, blockClone and blockCloneRoot describe it like the
+    // members clone and cloneRoot.
+    //
+    // A pointer of the slot finds its T at the same place in the new object as
+    // in the previous one, so the two must be cloned as the same type. If they
+    // are not, the slot stays where it is, the reference is dropped and false is
+    // returned.
+    //
+    // Nothing waits. The guards of the object the slot leaves end on that object,
+    // and so does a write already under way: it came first.
+    bool replace(ControlBlockBase<M> *block,
+                 void *blockData,
+                 CloneFunction blockClone,
+                 const void *blockCloneRoot) noexcept
+    {
+        const CloneSource<M> next = sourceOf(block, blockData, blockClone, blockCloneRoot);
+
+        ControlBlockBase<M> *dropped = block;
+        bool replaced = false;
+        {
+            const std::lock_guard guard(spin);
+            if (block == cb) {
+                replaced = true; // nothing to move, the reference is one too many
+            } else if (const CloneSource<M> previous = sourceOf(cb, data, clone, cloneRoot);
+                       next.function && previous.function == next.function) {
+                const auto offset = static_cast<const std::byte *>(data)
+                                    - static_cast<const std::byte *>(previous.root);
+                dropped = cb;
+                cb = block;
+                data = const_cast<std::byte *>(static_cast<const std::byte *>(next.root)) + offset;
+                clone = blockClone;
+                cloneRoot = blockCloneRoot;
+                // As in detach()
+                pins = 0;
+                ++generation;
+                replaced = true;
+            }
+        }
+        dropped->releaseShared();
+        return replaced;
     }
 };
 
@@ -1016,17 +1110,19 @@ std::ptrdiff_t baseOffset(CopyOnWriteSlot<M> *slot, std::ptrdiff_t fromOffset) n
     To *to = from;
     const auto offset = static_cast<const std::byte *>(static_cast<const void *>(to))
                         - static_cast<const std::byte *>(static_cast<const void *>(from));
-    slot->unpin(pinned.cb);
+    slot->unpin(pinned.cb, pinned.generation);
     return offset;
 }
 
 // Drops the reference a lock guard holds on its block. A guard created through a
 // slot has to tell the slot, which keeps count of them.
 template<SharedMutex M>
-void releaseGuarded(ControlBlockBase<M> *cb, CopyOnWriteSlot<M> *slot) noexcept
+void releaseGuarded(ControlBlockBase<M> *cb,
+                    CopyOnWriteSlot<M> *slot,
+                    std::size_t generation) noexcept
 {
     if (slot)
-        slot->unpin(cb);
+        slot->unpin(cb, generation);
     else
         cb->releaseShared();
 }
@@ -1051,6 +1147,7 @@ class [[nodiscard]] SharedLockGuard
     detail::ControlBlockBase<M> *m_cb;
     // Only set by a pointer that shares a slot, see detail::releaseGuarded()
     detail::CopyOnWriteSlot<M> *m_slot{nullptr};
+    std::size_t m_generation{0};
 
     SharedLockGuard(detail::ControlBlockBase<M> *cb, const T *data)
         : m_data(data)
@@ -1065,11 +1162,12 @@ class [[nodiscard]] SharedLockGuard
     // Adopts a block the slot has already pinned and locked. The pin keeps the
     // slot alive too.
     SharedLockGuard(detail::CopyOnWriteSlot<M> *slot,
-                    detail::ControlBlockBase<M> *cb,
+                    const typename detail::CopyOnWriteSlot<M>::Pinned &pinned,
                     const T *data) noexcept
         : m_data(data)
-        , m_cb(cb)
+        , m_cb(pinned.cb)
         , m_slot(slot)
+        , m_generation(pinned.generation)
     {}
 
 public:
@@ -1079,7 +1177,7 @@ public:
         // the control block, and with it the mutex
         if (m_cb) {
             m_cb->mutex.unlock_shared();
-            detail::releaseGuarded(m_cb, m_slot);
+            detail::releaseGuarded(m_cb, m_slot, m_generation);
         }
     }
 
@@ -1087,6 +1185,7 @@ public:
         : m_data(std::exchange(other.m_data, nullptr))
         , m_cb(std::exchange(other.m_cb, nullptr))
         , m_slot(std::exchange(other.m_slot, nullptr))
+        , m_generation(other.m_generation)
     {}
 
     SharedLockGuard(const SharedLockGuard &) = delete;
@@ -1112,6 +1211,7 @@ class [[nodiscard]] UniqueLockGuard
     detail::ControlBlockBase<M> *m_cb;
     // Only set by a pointer that shares a slot, see detail::releaseGuarded()
     detail::CopyOnWriteSlot<M> *m_slot{nullptr};
+    std::size_t m_generation{0};
 
     UniqueLockGuard(detail::ControlBlockBase<M> *cb, T *data)
         : m_data(data)
@@ -1126,11 +1226,12 @@ class [[nodiscard]] UniqueLockGuard
     // Adopts a block the slot has already pinned and locked. The pin keeps the
     // slot alive too.
     UniqueLockGuard(detail::CopyOnWriteSlot<M> *slot,
-                    detail::ControlBlockBase<M> *cb,
+                    const typename detail::CopyOnWriteSlot<M>::Pinned &pinned,
                     T *data) noexcept
         : m_data(data)
-        , m_cb(cb)
+        , m_cb(pinned.cb)
         , m_slot(slot)
+        , m_generation(pinned.generation)
     {}
 
 public:
@@ -1140,7 +1241,7 @@ public:
         // the control block, and with it the mutex
         if (m_cb) {
             m_cb->mutex.unlock();
-            detail::releaseGuarded(m_cb, m_slot);
+            detail::releaseGuarded(m_cb, m_slot, m_generation);
         }
     }
 
@@ -1148,6 +1249,7 @@ public:
         : m_data(std::exchange(other.m_data, nullptr))
         , m_cb(std::exchange(other.m_cb, nullptr))
         , m_slot(std::exchange(other.m_slot, nullptr))
+        , m_generation(other.m_generation)
     {}
 
     UniqueLockGuard(const UniqueLockGuard &) = delete;
@@ -2308,7 +2410,7 @@ public:
             // Not const, so nobody else is using this pointer right now
             dropOwnReference();
             const auto pinned = slot->lockUnique();
-            return UniqueLockGuard<T, M>(slot, pinned.cb, resolve(slot, pinned.data));
+            return UniqueLockGuard<T, M>(slot, pinned, resolve(slot, pinned.data));
         }
 
         SAFECPP_EXPECT(m_pointer.m_cb != nullptr, "CopyOnWritePtr is null!");
@@ -2320,7 +2422,7 @@ public:
     {
         if (Slot *slot = this->slot()) {
             const auto pinned = slot->lockShared();
-            return SharedLockGuard<T, M>(slot, pinned.cb, resolve(slot, pinned.data));
+            return SharedLockGuard<T, M>(slot, pinned, resolve(slot, pinned.data));
         }
         SAFECPP_EXPECT(m_pointer.m_cb != nullptr, "CopyOnWritePtr is null!");
         return m_pointer.readLock();
@@ -2385,6 +2487,8 @@ CopyOnWritePtr<T, M> allocateCopyOnWrite(const Allocator &allocator, Args &&...a
 //    threads may do it at once. See CopyOnWritePtr::m_slot for what that costs.
 //  - snapshot() is the way out: an independent CopyOnWritePtr to the current
 //    value, which later writes to the slot do not touch.
+//  - replace() is the way back in: it gives every pointer of the slot the object
+//    of another CopyOnWritePtr, a snapshot for instance, without cloning it.
 //  - The slot is the identity. ==, <=>, owner() and std::hash work on it and do
 //    not change when the object is cloned, so unlike a CopyOnWritePtr this pointer
 //    can be a key.
@@ -2496,9 +2600,9 @@ class SharedCopyOnWritePtr
             if (target) {
                 offset = static_cast<const std::byte *>(static_cast<const void *>(target))
                          - static_cast<const std::byte *>(pinned.data);
-                check = m_slot->template admitCast<T, Target>(pinned.cb);
+                check = m_slot->template admitCast<T, Target>(pinned);
             }
-            m_slot->unpin(pinned.cb);
+            m_slot->unpin(pinned.cb, pinned.generation);
 
             if (check == Slot::CastCheck::Moved)
                 continue; // a writer replaced the object meanwhile, look at the new one
@@ -2587,7 +2691,8 @@ public:
     }
 
     // Assigning re-seats this pointer only, the other pointers of the slot it
-    // leaves are not affected. Write to the object to change it for all of them.
+    // leaves are not affected. Write to the object, or replace() it, to change it
+    // for all of them.
     constexpr SharedCopyOnWritePtr &operator=(const SharedCopyOnWritePtr &other) noexcept
     {
         if (this != &other)
@@ -2691,14 +2796,14 @@ public:
     {
         SAFECPP_EXPECT(m_slot != nullptr, "SharedCopyOnWritePtr is null!");
         const auto pinned = m_slot->lockUnique();
-        return UniqueLockGuard<T, M>(m_slot, pinned.cb, resolve(pinned.data));
+        return UniqueLockGuard<T, M>(m_slot, pinned, resolve(pinned.data));
     }
 
     SharedLockGuard<T, M> readLock() const
     {
         SAFECPP_EXPECT(m_slot != nullptr, "SharedCopyOnWritePtr is null!");
         const auto pinned = m_slot->lockShared();
-        return SharedLockGuard<T, M>(m_slot, pinned.cb, resolve(pinned.data));
+        return SharedLockGuard<T, M>(m_slot, pinned, resolve(pinned.data));
     }
 
     // An independent copy-on-write pointer to the current value. Nothing is cloned
@@ -2719,6 +2824,51 @@ public:
         }
         return result;
     }
+
+    // The way back in: from here on every pointer of the slot has the object of
+    // value, the CopyOnWritePtr the slot belongs to included. Nothing is cloned.
+    // The object stays shared with value until either side writes, so the next
+    // write through the slot clones it and value does not see it.
+    //
+    //     auto before = item.snapshot();
+    //     item.writeLock()->name = "x";
+    //     item.replace(before);           // every pointer of the slot has it back
+    //
+    // Assigning re-seats this one pointer, this changes the slot. Const for the
+    // same reason as writeLock().
+    //
+    // Every pointer of the slot finds its T at the same place in the new object as
+    // in the previous one, so both must be cloned as the same type: the complete
+    // type of an object made by makeCopyOnWrite(), the adopted one of an object
+    // adopted from a SharedPtr. If they are not, std::invalid_argument is thrown
+    // and the slot keeps its object.
+    //
+    // Never waits. The guards of the object the slot leaves end on that object,
+    // and so does a write that is under way: it came first.
+    void replace(CopyOnWritePtr<T, M> value) const
+    {
+        SAFECPP_EXPECT(m_slot != nullptr, "SharedCopyOnWritePtr is null!");
+        // Only the object of value counts, not the slot it may share with others
+        if (value.slot())
+            value = CopyOnWritePtr<T, M>(std::as_const(value));
+        SAFECPP_EXPECT(value.m_pointer.m_cb != nullptr,
+                       "SharedCopyOnWritePtr cannot replace its object with a null pointer!");
+
+        // The slot takes the reference, whether it keeps it or not
+        SharedPtr<T, M> &object = value.m_pointer;
+        const bool knowsClone = value.m_clone && value.m_cloneOwner == object.m_cb;
+        auto *data = const_cast<std::remove_cv_t<T> *>(std::exchange(object.m_data, nullptr));
+        if (!m_slot->replace(std::exchange(object.m_cb, nullptr),
+                             data,
+                             knowsClone ? value.m_clone : nullptr,
+                             knowsClone ? value.m_cloneRoot : nullptr)) {
+            throw std::invalid_argument(
+                "safe::SharedCopyOnWritePtr cannot replace its object with one of another type");
+        }
+    }
+
+    // A slot always has an object
+    void replace(std::nullptr_t) const = delete;
 };
 
 template<typename T, SharedMutex M>
