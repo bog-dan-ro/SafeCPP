@@ -1,0 +1,2 @@
+Tests: installed
+Depends: @, cmake, g++ (>= 4:13), ninja-build

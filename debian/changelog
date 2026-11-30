@@ -1,0 +1,5 @@
+safecpp (1.0.0+git20261123.75faca4-1) unstable; urgency=medium
+
+  * Add Debian packaging for SafeCpp.
+
+ -- BogDan Vatra <bogdan@kde.org>  Mon, 30 Nov 2026 12:46:00 +0200

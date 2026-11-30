@@ -1,0 +1,16 @@
+# Building the Debian package
+
+Install the build dependencies in debian/control. Run
+`dpkg-buildpackage -us -uc -b` to build `libsafecpp-dev`. The build runs
+the upstream test suite.
+
+For a source build, create the upstream archive from the commit recorded
+in debian/changelog. Use its upstream version, the part before the Debian
+revision, in the archive name `../safecpp_<version>.orig.tar.xz`. Run
+`dpkg-buildpackage -us -uc -S` to produce the source package.
+
+The Debian package ships `SafeCpp.h` under `/usr/include/safecpp` and its CMake
+configuration under `/usr/share/cmake/SafeCpp`. Use
+`find_package(SafeCpp 1.0 CONFIG REQUIRED)` and link to `Safe::CPP`.
+On systems with a previous copy of SafeCpp bundled in libzxkit-dev,
+`-DSafeCpp_DIR=/usr/share/cmake/SafeCpp` selects this standalone package.

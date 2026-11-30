@@ -1,0 +1,21 @@
+Source: safecpp
+Section: libs
+Priority: optional
+Maintainer: BogDan Vatra <bogdan@kde.org>
+Build-Depends: debhelper-compat (= 13),
+ cmake (>= 3.20),
+ g++ (>= 4:13),
+ ninja-build,
+Standards-Version: 4.7.4
+Homepage: https://github.com/bog-dan-ro/SafeCPP
+Rules-Requires-Root: no
+
+Package: libsafecpp-dev
+Section: libdevel
+Architecture: all
+Multi-Arch: foreign
+Depends: ${misc:Depends}
+Description: C++23 smart pointers with built-in synchronization
+ SafeCpp provides shared, weak and copy-on-write pointers with lock guards
+ for access to shared objects. This package includes the header and the
+ Safe::CPP CMake target.

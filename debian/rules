@@ -1,0 +1,12 @@
+#!/usr/bin/make -f
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+
+%:
+	dh $@ --buildsystem=cmake+ninja --builddirectory=build-debian
+
+override_dh_auto_configure:
+	dh_auto_configure -- \
+		-DSAFECPP_BUILD_EXAMPLES=OFF -DSAFECPP_INSTALL=ON \
+		-DSAFECPP_BUILD_TESTS=$(if $(filter nocheck,$(DEB_BUILD_OPTIONS) $(DEB_BUILD_PROFILES)),OFF,ON) \
+		-DCMAKE_INSTALL_INCLUDEDIR=include/safecpp -DCMAKE_INSTALL_LIBDIR=share

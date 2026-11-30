@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+test_dir=$(mktemp -d)
+trap 'rm -rf "$test_dir"' EXIT
+
+cat >"$test_dir/CMakeLists.txt" <<'CMAKE'
+cmake_minimum_required(VERSION 3.20)
+project(SafeCppConsumer LANGUAGES CXX)
+find_package(SafeCpp 1.0 CONFIG REQUIRED)
+add_executable(consumer consumer.cpp)
+target_link_libraries(consumer PRIVATE Safe::CPP)
+CMAKE
+cat >"$test_dir/consumer.cpp" <<'CPP'
+#include <SafeCpp.h>
+
+int main()
+{
+    auto shared = safe::makeShared<int>(41);
+    ++*shared.writeLock();
+    return *shared.readLock() == 42 ? 0 : 1;
+}
+CPP
+cmake -G Ninja -S "$test_dir" -B "$test_dir/build" \
+    "-DSafeCpp_DIR=${SAFECPP_PACKAGE_DIR:-/usr/share/cmake/SafeCpp}"
+cmake --build "$test_dir/build"
+"$test_dir/build/consumer"

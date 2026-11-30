@@ -1,1 +1,9 @@
 build
+
+/build-debian/
+/debian/.debhelper/
+/debian/debhelper-build-stamp
+/debian/files
+/debian/libsafecpp-dev/
+/debian/*.debhelper.log
+/debian/*.substvars
