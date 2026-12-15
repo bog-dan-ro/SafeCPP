@@ -1,3 +1,9 @@
+safecpp (1.0.0+git20261123.75faca4-2) unstable; urgency=medium
+
+  * Be cross-compile friendly
+
+ -- BogDan Vatra <bogdan@kde.org>  Tue, 15 Dec 2026 15:29:49 +0200
+
 safecpp (1.0.0+git20261123.75faca4-1) unstable; urgency=medium
 
   * Add Debian packaging for SafeCpp.

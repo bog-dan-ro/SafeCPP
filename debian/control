@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: BogDan Vatra <bogdan@kde.org>
 Build-Depends: debhelper-compat (= 13),
  cmake (>= 3.20),
- g++ (>= 4:13),
+ g++-for-host (>= 4:13),
  ninja-build,
 Standards-Version: 4.7.4
 Homepage: https://github.com/bog-dan-ro/SafeCPP
